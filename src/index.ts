@@ -71,25 +71,69 @@ async function callRunwayAsync(
   return response;
 }
 
+const DEFAULT_IMAGE_TO_VIDEO_MODEL = "gen4_turbo";
+const DEFAULT_TEXT_TO_VIDEO_MODEL = "seedance2_5";
+const DEFAULT_TEXT_TO_IMAGE_MODEL = "gen4_image";
+const DEFAULT_VIDEO_TO_VIDEO_MODEL = "gen4_aleph";
+
+// The model id is passed straight through to the Runway API (no local enum), so new models work
+// as soon as Runway ships them. This list is a hint for the caller, not a validation list.
+const MODEL_NOTE =
+  "Known video models: gen4_turbo, gen4.5, seedance2, seedance2_fast, seedance2_mini, seedance2_5, hailuo3, happywan_prime, happywan, veo3.1, veo3.1_fast, kling3.0_*.";
+
 // 1. Generate video from image
 server.tool(
   "runway_generateVideo",
-  "Generate a video from an image and a text prompt. Accepted ratios are 1280:720, 720:1280, 1104:832, 832:1104, 960:960, 1584:672. Use 1280:720 by default. For duration, there are only either 5 or 10 seconds. Use 5 seconds by default. If the user asks to generate a video, always first use generateImage to generate an image first, then use the image to generate a video.",
+  `Generate a video from an image and a text prompt. Default model is gen4_turbo: ratios 1280:720, 720:1280, 1104:832, 832:1104, 960:960, 1584:672 (use 1280:720 by default) and duration of 5 or 10 seconds (use 5 by default). Pass \`model\` to use a newer model. ${MODEL_NOTE} Each model has its own ratio and duration limits (e.g. seedance2_5 up to 30s with pixel ratios, hailuo3 up to 15s with aspect-string ratios like "16:9", veo3.1 exactly 4, 6 or 8s), so check the API's 400 error if a value is rejected. If the user asks to generate a video, always first use generateImage to generate an image first, then use the image to generate a video.`,
   {
     promptImage: z.string(),
     promptText: z.string().optional(),
     ratio: z.string(),
     duration: z.number(),
+    model: z.string().optional().describe(`Runway video model id. Defaults to ${DEFAULT_IMAGE_TO_VIDEO_MODEL}.`),
+    audio: z.boolean().optional().describe("Generate native audio, for models that support it (e.g. seedance2, veo3.1)."),
   },
   async (params) => {
     const task = await callRunwayAsync("/image_to_video", {
       method: "POST",
       body: JSON.stringify({
-        model: "gen4_turbo",
+        model: params.model ?? DEFAULT_IMAGE_TO_VIDEO_MODEL,
         promptImage: params.promptImage,
         promptText: params.promptText,
         ratio: params.ratio,
         duration: params.duration,
+        ...(params.audio !== undefined ? { audio: params.audio } : {}),
+      }),
+    });
+    return { content: [{ type: "text", text: JSON.stringify(task) }] };
+  }
+);
+
+// 1b. Generate video from text
+server.tool(
+  "runway_generateVideoFromText",
+  `Generate a video from a text prompt (optionally with reference images). Default model is ${DEFAULT_TEXT_TO_VIDEO_MODEL}. ${MODEL_NOTE} Ratio and duration limits differ per model: seedance2_5 takes pixel ratios (1280:720, 720:1280, 1920:1080) up to 30s, happywan_prime takes 2-45s with 1920:1080, hailuo3 takes aspect strings (16:9, 9:16, 1:1...) up to 15s. If a value is rejected the API's 400 error lists the accepted options.`,
+  {
+    promptText: z.string(),
+    ratio: z.string(),
+    duration: z.number(),
+    model: z.string().optional().describe(`Runway video model id. Defaults to ${DEFAULT_TEXT_TO_VIDEO_MODEL}.`),
+    audio: z.boolean().optional().describe("Generate native audio/dialogue, for models that support it."),
+    references: z
+      .array(z.object({ uri: z.string(), tag: z.string().optional() }))
+      .optional()
+      .describe("Reference images, for models that accept them (e.g. happywan_prime)."),
+  },
+  async ({ promptText, ratio, duration, model, audio, references }) => {
+    const task = await callRunwayAsync("/text_to_video", {
+      method: "POST",
+      body: JSON.stringify({
+        model: model ?? DEFAULT_TEXT_TO_VIDEO_MODEL,
+        promptText,
+        ratio,
+        duration,
+        ...(audio !== undefined ? { audio } : {}),
+        ...(references && references.length > 0 ? { references } : {}),
       }),
     });
     return { content: [{ type: "text", text: JSON.stringify(task) }] };
@@ -110,12 +154,16 @@ server.tool(
     referenceImages: z
       .array(z.object({ uri: z.string(), tag: z.string().optional() }))
       .optional(),
+    model: z
+      .string()
+      .optional()
+      .describe(`Runway image model id. Defaults to ${DEFAULT_TEXT_TO_IMAGE_MODEL}. Others: gen4_image_turbo, gemini_image3_pro, gemini_image3.1_flash, gpt_image_2, seedream5_pro, seedream5_lite. Each family has its own ratio enum.`),
   },
-  async ({ promptText, ratio, referenceImages }) => {
+  async ({ promptText, ratio, referenceImages, model }) => {
     const task = await callRunwayAsync("/text_to_image", {
       method: "POST",
       body: JSON.stringify({
-        model: "gen4_image",
+        model: model ?? DEFAULT_TEXT_TO_IMAGE_MODEL,
         promptText,
         ratio,
         referenceImages,
@@ -164,8 +212,12 @@ and the reference image has the tag "IMG_1", the model will use that reference i
     referenceImages: z
       .array(z.object({ uri: z.string(), tag: z.string().optional() }))
       .optional(),
+    model: z
+      .string()
+      .optional()
+      .describe(`Runway video-to-video model id. Defaults to ${DEFAULT_VIDEO_TO_VIDEO_MODEL}. Newer options include aleph2.`),
   },
-  async ({ promptText, videoUri, ratio, referenceImages }) => {
+  async ({ promptText, videoUri, ratio, referenceImages, model }) => {
     const task = await callRunwayAsync("/video_to_video", {
       method: "POST",
       body: JSON.stringify({
@@ -175,7 +227,7 @@ and the reference image has the tag "IMG_1", the model will use that reference i
         ...(referenceImages && referenceImages.length > 0
           ? { references: referenceImages }
           : {}),
-        model: "gen4_aleph",
+        model: model ?? DEFAULT_VIDEO_TO_VIDEO_MODEL,
       }),
     });
     return { content: [{ type: "text", text: JSON.stringify(task) }] };
